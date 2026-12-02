@@ -84,3 +84,42 @@ def restore_text(path, text):
         return n
     finally:
         db.close()
+
+
+# ===== طبقة المزامنة مع الملف (مستقلة عن أندرويد، قابلة للاختبار بمحاكاة المزوّد) =====
+def count_records(obj):
+    return sum(len(v) for v in obj.values() if isinstance(v, list))
+
+
+def sync_core(io, us, dbp):
+    """اقرأ الملف ← ادمج ← اكتب ← تحقّق بالقراءة بعد الكتابة. تُرجع تقريراً مفصّلاً بما حدث."""
+    info = io.info(us)
+    remote = io.read(us)
+    try:
+        remote_n = count_records(json.loads(remote)) if remote.strip() else 0
+    except ValueError:
+        raise ValueError("ملف المزامنة تالف أو ليس بصيغة JSON صحيحة")
+    n_in, out = merge_text(dbp, remote)
+    old = max(info.get("size", -1) or -1, len(remote.encode("utf-8")))
+    mode = io.write(us, out, old)
+    back = io.read(us)
+    auth = info.get("authority") or ""
+    return {"name": info.get("name") or "", "authority": auth, "drive": "com.google.android.apps.docs" in auth,
+            "remote_n": remote_n, "n_in": n_in, "out_n": count_records(json.loads(out)), "mode": mode,
+            "verified": back.strip() == out.strip(), "old": old, "new": len(out.encode("utf-8"))}
+
+
+def report_lines(r):
+    """سطور تقرير المزامنة بالعربية (كل سطر منفصل، بلا رموز خاصة ولا أقواس مختلطة الاتجاه)."""
+    L = ["تمت المزامنة بنجاح" if r["verified"] else "تمت الكتابة لكن التحقق لم ينجح"]
+    L.append(f"الملف: {r['name'] or 'غير معروف'}")
+    L.append("المصدر: Google Drive" if r["drive"] else "المصدر: ليس من Google Drive")
+    L.append(f"سجلات مقروءة من الملف: {r['remote_n']}   |   جديدة وصلت إلى الهاتف: {r['n_in']}")
+    L.append(f"سجلات مكتوبة في الملف: {r['out_n']}")
+    if not r["drive"]:
+        L.append("تنبيه: هذا الملف ليس من Google Drive، فلن يصل إلى الحاسوب. اضغط «تغيير ملف المزامنة» واختر الملف من قسم Drive.")
+    if not r["verified"]:
+        L.append("تنبيه: لم يتغير الملف بعد الكتابة. قد يكون للقراءة فقط، أو أن Drive لم يرفعه بعد. جرّب بعد قليل.")
+    if r["mode"] == "w":
+        L.append("ملاحظة: مزوّد الملفات لا يدعم المسح، فاستُخدم الحشو بمسافات (آمن).")
+    return L
