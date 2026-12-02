@@ -90,27 +90,63 @@ def numfilter(sub, from_undo):
     return "".join(c for c in sub.translate(m) if c.isdigit() or c == ".")
 
 
+class SafIO:
+    """قراءة/كتابة ملف عبر Storage Access Framework (يعمل مع Google Drive)."""
+    def _cr(self):
+        return PythonActivity.mActivity.getContentResolver()
+
+    def info(self, us):
+        uri = Uri.parse(us)
+        name, size = "", -1
+        try:
+            c = self._cr().query(uri, None, None, None, None)
+            if c is not None:
+                if c.moveToFirst():
+                    i, j = c.getColumnIndex("_display_name"), c.getColumnIndex("_size")
+                    name = c.getString(i) if i >= 0 else ""
+                    size = c.getLong(j) if (j >= 0 and not c.isNull(j)) else -1
+                c.close()
+        except Exception:
+            pass
+        return {"name": name, "size": size, "authority": uri.getAuthority() or ""}
+
+    def read(self, us):
+        ins = self._cr().openInputStream(Uri.parse(us))
+        rd = BufferedReader(InputStreamReader(ins, "UTF-8"))
+        out, line = [], rd.readLine()
+        while line is not None:
+            out.append(line)
+            line = rd.readLine()
+        rd.close()
+        return "\n".join(out)
+
+    def write(self, us, text, old_len):
+        data = text.encode("utf-8")
+        JString = autoclass("java.lang.String")
+        last = None
+        for mode, truncates in (("wt", True), ("rwt", True), ("w", False)):
+            try:
+                o = self._cr().openOutputStream(Uri.parse(us), mode)
+            except Exception as e:
+                last = e
+                continue
+            payload = data if truncates else data + b" " * max(0, old_len - len(data))
+            o.write(JString(payload.decode("utf-8")).getBytes("UTF-8"))
+            o.flush()
+            o.close()
+            return mode
+        raise last or RuntimeError("تعذّر فتح الملف للكتابة")
+
+
+IO = SafIO()
+
+
 def read_text(us):
-    ins = PythonActivity.mActivity.getContentResolver().openInputStream(Uri.parse(us))
-    rd = BufferedReader(InputStreamReader(ins, "UTF-8"))
-    out, line = [], rd.readLine()
-    while line is not None:
-        out.append(line)
-        line = rd.readLine()
-    rd.close()
-    return "\n".join(out)
+    return IO.read(us)
 
 
 def write_text(us, text):
-    cr = PythonActivity.mActivity.getContentResolver()
-    try:
-        o = cr.openOutputStream(Uri.parse(us), "wt")
-    except Exception:
-        o = cr.openOutputStream(Uri.parse(us), "w")
-    w = OutputStreamWriter(o, "UTF-8")
-    w.write(text)
-    w.flush()
-    w.close()
+    return IO.write(us, text, 0)
 
 
 # ---------- عناصر الواجهة (مطابقة لـ CSS تطبيق الآيفون) ----------
@@ -460,7 +496,9 @@ class AccApp(App):
     # ===== المزامنة والنسخ الاحتياطي عبر Google Drive (نفس ملف وصيغة تطبيق الآيفون والحاسوب) =====
     def say(self, msg, extra=None):
         sh = Sheet()
-        sh.box.add_widget(Txt(msg, 15))
+        for k, line in enumerate(msg if isinstance(msg, list) else [msg]):
+            sh.box.add_widget(Txt(line, 15 if k == 0 else 13, bold=(k == 0), color=INK if k == 0 else LBL))
+            sh.box.add_widget(Widget(size_hint_y=None, height=dp(4)))
         items = [("حسناً", IND, sh.dismiss)]
         if extra:
             items.insert(0, (extra[0], GRAY, lambda: (sh.dismiss(), extra[1]())))
@@ -486,11 +524,13 @@ class AccApp(App):
             return
         uri = intent.getData()
         us = uri.toString()
+        perm_ok = True
         try:
             PythonActivity.mActivity.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         except Exception:
-            pass
+            perm_ok = False
         if req == RC_PICK:
+            self.perm_ok = perm_ok
             open(self.cfgp, "w").write(us)
             Clock.schedule_once(lambda dt: self.sync_now(False), .2)
         else:
@@ -501,10 +541,10 @@ class AccApp(App):
             try:
                 if req == RC_SAVE:
                     write_text(us, syncdb.export_text(self.dbp))
-                    r = (True, "تم حفظ النسخة الاحتياطية ✓", 0)
+                    r = (True, "تم حفظ النسخة الاحتياطية بنجاح", 0)
                 else:
                     n = syncdb.restore_text(self.dbp, read_text(us))
-                    r = (True, f"تمت الاستعادة ✓ ({n} سجل)", 1)
+                    r = (True, f"تمت الاستعادة بنجاح ({n} سجل)", 1)
             except Exception as e:
                 r = (False, f"{type(e).__name__}: {e}"[:160], 0)
             Clock.schedule_once(lambda dt: self.done(r, False))
@@ -531,9 +571,8 @@ class AccApp(App):
 
         def work():
             try:
-                n_in, out = syncdb.merge_text(self.dbp, read_text(us))
-                write_text(us, out)
-                r = (True, f"تمت المزامنة بنجاح ✓ (واردة: {n_in})", n_in)
+                rep = syncdb.sync_core(IO, us, self.dbp)
+                r = (True, rep, rep["n_in"])
             except Exception as e:
                 r = (False, f"{type(e).__name__}: {e}"[:160], 0)
             Clock.schedule_once(lambda dt: self.done(r, silent))
@@ -545,8 +584,23 @@ class AccApp(App):
         self.sb.text = ar("تحديث (Google Drive)")
         if n:
             self.refresh()
-        if not silent or not ok:
-            self.say(msg if ok else "فشلت العملية: " + msg, ("تغيير ملف المزامنة", lambda: self.pick_file(RC_PICK)))
+        change = ("تغيير ملف المزامنة", lambda: self.pick_file(RC_PICK))
+        if ok and isinstance(msg, dict):
+            lines = syncdb.report_lines(msg)
+            if getattr(self, "perm_ok", True) is False:
+                lines.append("تنبيه: تعذّر حفظ صلاحية الوصول الدائمة؛ قد تحتاج لاختيار الملف مجدداً بعد إغلاق التطبيق.")
+            if silent and msg["verified"] and msg["drive"]:
+                return
+            return self.say(lines, change)
+        if ok:
+            return self.say(msg)
+        if "SecurityException" in msg or "ermission" in msg:
+            try:
+                os.remove(self.cfgp)
+            except OSError:
+                pass
+            return self.say(["انتهت صلاحية الوصول إلى الملف.", "اختر ملف المزامنة مرة أخرى من Google Drive."], ("اختيار الملف", lambda: self.pick_file(RC_PICK)))
+        self.say(["فشلت العملية:", msg], change)
 
     # ===== الطباعة / PDF (نافذة الطباعة في أندرويد: اختر «حفظ بصيغة PDF») =====
     def report_html(self):
